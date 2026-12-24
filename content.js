@@ -4,15 +4,15 @@
  * Davranış:
  *  - Kullanıcı bir repository sayfasındaysa (github.com/{sahip}/{repo})
  *    sayfanın başlık çubuğuna belirgin bir buton ekler.
- *  - Butona basılınca background.js'e mesaj atar ve sonucu
- *    sayfanın sağ üstünde küçük bir panelde gösterir.
- *  - Tarama hızlı URL itibar taramasıdır (background.js'e bakın).
- *  - GitHub bir SPA'dır: sayfa değişimlerini MutationObserver ile
- *    takip eder, buton gerekirse yeniden eklenir.
+ *  - Butona basılınca background.js'e PORT üzerinden bağlanır ve
+ *    İKİ tarama aynı anda başlar:
+ *      • URL itibarı  → anında panele düşer
+ *      • Dosya taraması → arka planda sürer, panel canlı güncellenir
+ *  - Panel bir durum makinesidir: her güncellemede baştan çizilir.
+ *  - GitHub bir SPA'dır: MutationObserver ile buton taze tutulur.
  *
- * Renkler GitHub'ın kendi CSS değişkenlerinden alınır, böylece
- * açık/koyu tema uyumludur. Değişken yoksa prefers-color-scheme
- * ile yedek renkler devreye girer.
+ * Renkler GitHub'ın kendi CSS değişkenlerinden alınır; yoksa
+ * prefers-color-scheme yedekleri devreye girer (karanlık tema uyumlu).
  */
 
 (function () {
@@ -37,7 +37,6 @@
     if (parts.length < 2) return null;
     const [owner, repo] = parts;
     if (NON_REPO_PATHS.has(owner)) return null;
-    // .github.io gibi özel sayfalar da birer repodur, aynen kabul edilir.
     return { owner, repo, url: 'https://github.com/' + owner + '/' + repo };
   }
 
@@ -49,7 +48,7 @@
     return dark ? fallbackDark : fallbackLight;
   }
 
-  /** Buton stilleri (bir kez eklenir). */
+  /** Buton + panel stilleri (bir kez eklenir). */
   function injectStyles() {
     if (document.getElementById('vt-scan-styles')) return;
     const style = document.createElement('style');
@@ -69,7 +68,7 @@
 
       #${PANEL_ID} {
         position: fixed; top: 64px; right: 16px; z-index: 9999;
-        width: 340px; max-height: 80vh; overflow-y: auto;
+        width: 360px; max-height: 80vh; overflow-y: auto;
         padding: 16px; border-radius: 8px; font-size: 13px;
         line-height: 1.5;
         color: ${cssVar('--fgColor-default', '#c9d1d9', '#1f2328')};
@@ -78,6 +77,7 @@
         box-shadow: 0 8px 24px rgba(0,0,0,0.35);
       }
       #${PANEL_ID} h3 { margin: 0 0 8px; font-size: 14px; }
+      #${PANEL_ID} h4 { margin: 10px 0 4px; font-size: 13px; }
       #${PANEL_ID} .vt-close {
         float: right; cursor: pointer; border: none; background: none;
         font-size: 15px; color: inherit; padding: 0 4px;
@@ -86,13 +86,15 @@
       #${PANEL_ID} .vt-good  { color: #3fb950; font-weight: 600; }
       #${PANEL_ID} .vt-bad   { color: #f85149; font-weight: 600; }
       #${PANEL_ID} .vt-muted { color: ${cssVar('--fgColor-muted', '#8b949e', '#656d76')}; }
+      #${PANEL_ID} .vt-section {
+        padding: 8px 0;
+        border-top: 1px solid ${cssVar('--borderColor-muted', '#21262d', '#d8dee4')};
+      }
       #${PANEL_ID} a { color: ${cssVar('--accentColor-fg', '#58a6ff', '#0969da')};
                        text-decoration: none; }
       #${PANEL_ID} a:hover { text-decoration: underline; }
-      #${PANEL_ID} .vt-links {
-        margin-top: 12px; padding-top: 10px;
-        border-top: 1px solid ${cssVar('--borderColor-muted', '#21262d', '#d8dee4')};
-      }
+      #${PANEL_ID} .vt-spin { display: inline-block; animation: vts 1s linear infinite; }
+      @keyframes vts { to { transform: rotate(360deg); } }
     `;
     document.head.appendChild(style);
   }
@@ -102,22 +104,19 @@
     const repo = parseRepo();
     if (!repo) return;
 
-    // Zaten bu repo için eklenmişse tekrar ekleme.
     const existing = document.getElementById(BUTTON_ID);
     if (existing && existing.dataset.repo === repo.owner + '/' + repo.repo) return;
-    if (existing) existing.remove(); // farklı repoya gittik, yeniden ekleyeceğiz
+    if (existing) existing.remove();
 
     injectStyles();
 
     const btn = document.createElement('button');
     btn.id = BUTTON_ID;
     btn.dataset.repo = repo.owner + '/' + repo.repo;
-    btn.title = 'Bu repository adresini VirusTotal ile tara';
+    btn.title = 'Repo adresini ve dosyalarını VirusTotal ile tara';
     btn.textContent = '🛡️ Tarama';
     btn.addEventListener('click', () => runScan(repo, btn));
 
-    // Buton için ev sahibi: GitHub'ın repo başlık çubuğu.
-    // DOM sık değiştiği için birkaç seçici denenir, olmazsa başlığın yanına.
     const host =
       document.querySelector('.pagehead-actions') ||
       document.querySelector('ul[data-view-component="true"].pagehead-actions') ||
@@ -129,7 +128,6 @@
       li.appendChild(btn);
       host.prepend(li);
     } else {
-      // Yedek: sayfanın sağ üstünde sabit konumda göster.
       btn.style.position = 'fixed';
       btn.style.top = '64px';
       btn.style.right = '16px';
@@ -138,83 +136,136 @@
     }
   }
 
-  /** Taramayı başlat: paneli aç, background'a mesaj at, sonucu yaz. */
+  /* --------------------- PANEL DURUM MAKİNESİ --------------------- */
+
+  // Her tarama için canlı durum: url ve file bölümleri ayrı izlenir.
+  let state = null;
+  let port = null;
+
   function runScan(repo, btn) {
     btn.disabled = true;
-    openPanel(`<h3>⏳ Taranıyor…</h3>
-               <div class="vt-muted">${repo.url}</div>
-               <div class="vt-muted">VirusTotal'a gönderiliyor — çoğu adres için sonuç anında gelir.</div>`);
 
-    chrome.runtime.sendMessage({ type: 'SCAN', url: repo.url }, (resp) => {
-      btn.disabled = false;
+    state = {
+      url: { status: 'pending' },
+      file: { status: 'pending' }
+    };
+    renderPanel();
 
-      if (chrome.runtime.lastError) {
-        openPanel(`<h3>❌ Hata</h3><div>${chrome.runtime.lastError.message}</div>`);
-        return;
-      }
-      if (!resp) {
-        openPanel(`<h3>❌ Hata</h3><div>Uzantıdan yanıt alınamadı.</div>`);
-        return;
-      }
-      if (resp.error === 'NO_KEY') {
-        openPanel(`
-          <h3>🔑 API anahtarı gerekli</h3>
-          <div>Uzantı ikonuna tıklayıp ücretsiz VirusTotal anahtarınızı kaydedin.</div>
-          <div style="margin-top:8px">
-            <a href="https://www.virustotal.com/gui/my-apikey" target="_blank" rel="noopener">
-              Anahtarımı nereden alırım? →</a>
-          </div>`);
-        return;
-      }
-      if (resp.error) {
-        openPanel(`<h3>❌ Hata</h3><div>${resp.message || resp.error}</div>`);
-        return;
-      }
-      if (resp.queued) {
-        openPanel(`
-          <h3>📨 Tarama kuyruğa alındı</h3>
-          <div>VirusTotal bu adresi henüz taramamış. Kısa süre sonra tekrar deneyin.</div>
-          <div style="margin-top:8px"><a href="${resp.reportUrl}" target="_blank" rel="noopener">VirusTotal raporunu aç →</a></div>`);
-        return;
-      }
-
-      renderResult(resp);
-    });
+    // Port: background tarama ilerledikçe bize haber verir.
+    port = chrome.runtime.connect({ name: 'vt-scan' });
+    port.onMessage.addListener(onPortMessage);
+    port.onDisconnect.addListener(() => { port = null; btn.disabled = false; });
+    port.postMessage({ type: 'SCAN', url: repo.url, owner: repo.owner, repo: repo.repo });
   }
 
-  /** Başarılı tarama sonucunu panelde göster (URL itibar taraması).
-   *
-   * Sade tasarım: motor sayısı tabloları gösterilmez (kafa karıştırıcı);
-   * tek bir net sonuç satırı + tarama tarihi + rapor linki yeterli.
-   */
-  function renderResult(resp) {
-    const s = resp.stats || {};
-    const harmful = (s.malicious || 0) + (s.suspicious || 0);
-
-    let date = 'Bilinmiyor';
-    if (resp.lastScanDate) {
-      date = new Date(resp.lastScanDate * 1000).toLocaleString('tr-TR');
+  function onPortMessage(msg) {
+    if (msg.stage === 'url') {
+      if (msg.error) state.url = { status: 'error', error: msg.error, message: msg.message };
+      else if (msg.queued) state.url = { status: 'queued', reportUrl: msg.reportUrl };
+      else state.url = { status: 'done', report: msg.report };
+    } else if (msg.stage === 'file') {
+      if (msg.error) state.file = { status: 'error', error: msg.error, message: msg.message };
+      else if (msg.queued) state.file = { status: 'queued', reportUrl: msg.reportUrl };
+      else if (msg.report) state.file = { status: 'done', report: msg.report };
+      else state.file = { status: msg.status };
     }
+    renderPanel();
+  }
 
-    let verdict;
-    if (harmful > 0) {
-      verdict = `<div class="vt-row vt-bad">⚠️ ${harmful} motor bu adresi riskli buldu</div>`;
-    } else {
-      verdict = `<div class="vt-row vt-good">✅ Riskli bulunmadı — adres temiz görünüyor</div>`;
+  /** URL bölümünün HTML'i. */
+  function urlSectionHtml() {
+    const u = state.url;
+    if (u.status === 'pending') {
+      return `<h4>🌐 Adres itibarı</h4>
+              <div class="vt-row vt-muted"><span class="vt-spin">⏳</span> Sorgulanıyor…</div>`;
     }
-
-    openPanel(`
-      <h3>🛡️ VirusTotal Sonucu</h3>
-      <div class="vt-row vt-muted">Taranan: repo adresi (URL itibarı)</div>
+    if (u.status === 'error') {
+      if (u.error === 'NO_KEY') {
+        return `<h4>🌐 Adres itibarı</h4>
+          <div class="vt-row">🔑 Uzantı ikonuna tıklayıp ücretsiz VirusTotal anahtarınızı kaydedin.
+          <a href="https://www.virustotal.com/gui/my-apikey" target="_blank" rel="noopener">Anahtar al →</a></div>`;
+      }
+      return `<h4>🌐 Adres itibarı</h4><div class="vt-row vt-bad">❌ ${u.message || u.error}</div>`;
+    }
+    if (u.status === 'queued') {
+      return `<h4>🌐 Adres itibarı</h4>
+        <div class="vt-row vt-muted">Bu adres VT'de henüz taranmamış; bir dakika sonra tekrar basın.</div>
+        <div class="vt-row"><a href="${u.reportUrl}" target="_blank" rel="noopener">Rapor sayfası →</a></div>`;
+    }
+    // done
+    const r = u.report;
+    const harmful = (r.stats.malicious || 0) + (r.stats.suspicious || 0);
+    const date = r.lastScanDate ? new Date(r.lastScanDate * 1000).toLocaleString('tr-TR') : 'Bilinmiyor';
+    const verdict = harmful > 0
+      ? `<div class="vt-row vt-bad">⚠️ ${harmful} motor bu adresi riskli buldu</div>`
+      : `<div class="vt-row vt-good">✅ Riskli bulunmadı — adres temiz görünüyor</div>`;
+    return `<h4>🌐 Adres itibarı</h4>
       ${verdict}
       <div class="vt-row vt-muted">Son tarama: ${date}</div>
-      <div class="vt-links">
-        <div class="vt-row"><a href="${resp.reportUrl}" target="_blank" rel="noopener">VirusTotal rapor sayfası →</a></div>
+      <div class="vt-row"><a href="${r.reportUrl}" target="_blank" rel="noopener">VirusTotal raporu →</a></div>`;
+  }
+
+  /** Dosya bölümünün HTML'i. */
+  function fileSectionHtml() {
+    const f = state.file;
+    const statusText = {
+      pending:       'Sırada…',
+      checking:      'Repo bilgileri alınıyor…',
+      downloading:   'ZIP indiriliyor…',
+      checking_vt:   'VT\'de önceden taranmış mı bakılıyor…',
+      uploading:     'ZIP VirusTotal\'a yükleniyor…',
+      analyzing:     '70+ motor analiz ediyor (1–3 dk)…'
+    };
+    if (f.status in statusText) {
+      return `<h4>📦 Dosya taraması</h4>
+        <div class="vt-row vt-muted"><span class="vt-spin">⏳</span> ${statusText[f.status]}</div>
+        <div class="vt-row vt-muted">Bu arka planda sürer; sonucu beklemeden sayfada gezebilirsin.</div>`;
+    }
+    if (f.status === 'error') {
+      if (f.error === 'TOO_BIG') {
+        return `<h4>📦 Dosya taraması</h4>
+          <div class="vt-row">📦 Repo ~<b>${f.sizeMB} MB</b>; ücretsiz anahtar 32 MB üstünü kabul etmiyor.
+          ZIP'i elle <a href="https://www.virustotal.com" target="_blank" rel="noopener">virustotal.com</a>'a sürükleyebilirsin.</div>`;
+      }
+      if (f.error === 'DOWNLOAD_FAILED') {
+        return `<h4>📦 Dosya taraması</h4>
+          <div class="vt-row">📥 ZIP indirilemedi — repo özel olabilir ya da GitHub geçici hata verdi.</div>`;
+      }
+      return `<h4>📦 Dosya taraması</h4><div class="vt-row vt-bad">❌ ${f.message || f.error}</div>`;
+    }
+    if (f.status === 'queued') {
+      return `<h4>📦 Dosya taraması</h4>
+        <div class="vt-row vt-muted">📨 VirusTotal dosyaları hâlâ işliyor. Birkaç dakika sonra
+        <b>tekrar aynı butona bas</b> — yeniden yükleme yapmadan hazır sonucu getirir.</div>
+        <div class="vt-row"><a href="${f.reportUrl}" target="_blank" rel="noopener">Rapor sayfası →</a></div>`;
+    }
+    // done
+    const r = f.report;
+    const harmful = (r.stats.malicious || 0) + (r.stats.suspicious || 0);
+    const date = r.lastScanDate ? new Date(r.lastScanDate * 1000).toLocaleString('tr-TR') : 'Bilinmiyor';
+    const verdict = harmful > 0
+      ? `<div class="vt-row vt-bad">⚠️ ${harmful} motor dosyalarda risk buldu</div>`
+      : `<div class="vt-row vt-good">✅ Dosyalarda risk bulunmadı</div>`;
+    return `<h4>📦 Dosya taraması</h4>
+      ${verdict}
+      <div class="vt-row vt-muted">Son tarama: ${date}</div>
+      <div class="vt-row"><a href="${r.reportUrl}" target="_blank" rel="noopener">Dosya detay raporu →</a></div>`;
+  }
+
+  /** Paneli mevcut duruma göre baştan çiz. */
+  function renderPanel() {
+    const links = `
+      <div class="vt-section">
         <div class="vt-row"><a href="https://github.com/${location.pathname.split('/').filter(Boolean).slice(0,2).join('/')}/network/dependencies" target="_blank" rel="noopener">Dependency grafı & uyarılar →</a></div>
         <div class="vt-row"><a href="${location.origin + location.pathname}/security/policy" target="_blank" rel="noopener">Security policy (SECURITY.md) →</a></div>
         <div class="vt-row"><a href="${location.origin + location.pathname}/security/dependabot" target="_blank" rel="noopener">Dependabot uyarıları →</a></div>
-        <div class="vt-row vt-muted" style="margin-top:6px">Derin tarama (dosyalar): repo ZIP'ini VT rapor sayfasına sürükleyin.</div>
-      </div>
+      </div>`;
+
+    openPanel(`
+      <h3>🛡️ VirusTotal Güvenlik Taraması</h3>
+      <div class="vt-section">${urlSectionHtml()}</div>
+      <div class="vt-section">${fileSectionHtml()}</div>
+      ${links}
     `);
   }
 
@@ -224,7 +275,10 @@
     const panel = document.createElement('div');
     panel.id = PANEL_ID;
     panel.innerHTML = html + '<button class="vt-close" title="Kapat">✕</button>';
-    panel.querySelector('.vt-close').addEventListener('click', closePanel);
+    panel.querySelector('.vt-close').addEventListener('click', () => {
+      if (port) { port.disconnect(); port = null; }
+      closePanel();
+    });
     document.body.appendChild(panel);
   }
 

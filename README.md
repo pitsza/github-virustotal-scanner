@@ -1,8 +1,8 @@
 # 🛡️ GitHub VirusTotal Scanner
 
-Check any GitHub repository's URL reputation with **VirusTotal in one click** —
-right from the repo page. **Instant results**, works with a **free** VirusTotal
-API key.
+**Two scans in one click** for any GitHub repository — instant URL reputation
+plus a full background file scan via **VirusTotal**. Works with a **free**
+VirusTotal API key.
 
 [![Manifest V3](https://img.shields.io/badge/Manifest-V3-blue)]()
 [![Brave](https://img.shields.io/badge/Brave-Chromium-orange)]()
@@ -12,46 +12,45 @@ API key.
 
 ## ✨ What it does
 
-When you open any repository on `github.com`, a green **🛡️ Tarama (Scan)** button
-appears next to the repo title. One click sends the repo's URL to the
-[VirusTotal API v3](https://docs.virustotal.com/reference/url-info) and shows the
-result in a small panel on the page:
+When you open any repository on `github.com`, a green **🛡️ Tarama (Scan)**
+button appears next to the repo title. One click starts **both** scans:
 
-- ✅ / ⚠️ A single clear verdict: risky or clean
-- 📅 Date of the last VirusTotal scan
-- 🔗 Direct link to the full VirusTotal report
-- 🔒 Quick links to GitHub's own security pages:
-  - Dependency graph & alerts
-  - Dependabot alerts
-  - Security policy (`SECURITY.md`)
+### 🌐 Address reputation — instant
+The repo URL (`https://github.com/owner/repo`) is checked against VirusTotal's
+70+ engine reputation data. The verdict (✅ clean / ⚠️ risky, scan date,
+report link) appears in the panel within seconds.
+
+### 📦 File scan — in the background
+Meanwhile the extension downloads the repository **as a ZIP**, uploads it to
+VirusTotal (`POST /files`), and **70+ antivirus engines scan every file inside**.
+The panel shows live progress ("downloading…" → "engines analyzing…") and the
+file verdict appears as soon as it's ready — you can keep browsing meanwhile.
+
+Already-scanned repos are not re-uploaded: VirusTotal identifies the ZIP by
+its SHA-256 hash, so re-clicking the button fetches the cached result instantly.
 
 The button and panel follow GitHub's theme automatically (light & dark).
-
-## ⚡ Why URL reputation (not file upload)?
-
-This extension is built for **speed**: most GitHub URLs are already known to
-VirusTotal, so the verdict usually appears **instantly**.
-
-It answers *"is this address trusted?"* — not *"is every file in this repo
-safe?"*. For a deep, file-by-file scan: open the linked VirusTotal report page
-and drag-and-drop the repo's ZIP there (Code → Download ZIP). VirusTotal will
-run 70+ engines over every file.
 
 ## 💸 Do I need to pay for VirusTotal?
 
 **No.** A free VirusTotal Community account is enough:
 sign up at [virustotal.com](https://www.virustotal.com), copy your personal API
 key from [your API key page](https://www.virustotal.com/gui/my-apikey), and paste
-it into the extension. Free keys allow 4 requests/minute — the extension stays
-under that automatically.
+it into the extension.
+
+**Free key limits to know about:**
+- File scans: max **32 MB** (the extension warns you for bigger repos)
+- 4 requests/minute — the extension stays under it automatically
+- First-time file scans take 1–3 minutes while engines run
 
 ## 🔐 Is my API key safe?
 
 Yes. The key is stored **only on your computer** in `chrome.storage.local`.
 It is never hardcoded, never sent anywhere except to VirusTotal's own API
-(in the request header). The extension contains no analytics, no tracking,
-and no bundled secrets. Nothing is uploaded anywhere — only the repo URL is
-checked.
+(in the request header). No analytics, no tracking, no bundled secrets.
+
+**What gets uploaded?** Only the repository's ZIP archive, sent directly from
+your browser to VirusTotal — plus the repo URL for the reputation check.
 
 ## 📥 Installation (Brave or Chrome)
 
@@ -69,49 +68,51 @@ checked.
 
 ## 🖼️ How it looks
 
-| State | Panel shows |
+| Section | States |
 |---|---|
-| ⏳ Scanning | "Taranıyor…" (instant for most repos) |
-| ✅ Clean | "Riskli bulunmadı — adres temiz görünüyor" |
-| ⚠️ Risky | How many engines flagged the address |
-| 📨 First-ever scan | "Queued" note — retry in a minute |
-| 🔑 No key | Instructions with a link to get a free key |
+| 🌐 Address reputation | ⏳ → ✅ clean / ⚠️ risky + date + report link |
+| 📦 File scan | ⏳ downloading → uploading → analyzing → ✅/⚠️ verdict, or "queued", or 32 MB warning |
+
+The panel updates live — no need to wait around with nothing happening.
 
 ## 🧩 Files
 
 | File | Purpose |
 |---|---|
 | `manifest.json` | Extension manifest (Manifest V3, permissions) |
-| `content.js` | Content script: adds the scan button + result panel to GitHub |
-| `background.js` | Service worker: all VirusTotal API calls (avoids CORS) |
+| `content.js` | Content script: scan button + live two-section result panel |
+| `background.js` | Service worker: URL check, ZIP download, VirusTotal uploads/polls |
 | `popup.html` / `popup.js` | Settings popup for saving your API key |
 | `README.md` | This guide |
 | `LICENSE` | MIT |
 
 ## 🛠️ How it works (for developers)
 
-1. `content.js` detects repo pages (`github.com/{owner}/{repo}`), injects the
-   button, and re-injects it on SPA navigation via a `MutationObserver`.
-2. On click it messages the service worker with the repo URL.
-3. `background.js`:
-   - Reads the key from `chrome.storage.local` (never from the page).
-   - Queries `GET /api/v3/urls/{id}` where `{id}` = base64 of the URL (padding stripped).
-   - If never scanned, submits `POST /api/v3/urls` and polls every 20 s
-     (staying under the free 4 req/min limit; 429s are retried, not surfaced).
+1. `content.js` detects repo pages (`github.com/{owner}/{repo}`) and injects
+   the button (re-injected on SPA navigation via `MutationObserver`).
+2. On click it opens a **port** (`chrome.runtime.connect`) to the service
+   worker — a one-shot message wouldn't allow live updates.
+3. `background.js` runs both scans concurrently and pushes progress messages
+   over the port:
+   - **URL:** `GET /api/v3/urls/{base64-of-url}` → (if unknown) `POST /api/v3/urls`
+     → poll every 20 s.
+   - **Files:** repo metadata from `api.github.com` (branch + 32 MB size check)
+     → ZIP from `codeload.github.com` → SHA-256 (`crypto.subtle`)
+     → `GET /api/v3/files/{sha256}` (cache hit = instant)
+     → otherwise `POST /api/v3/files` → poll every 20 s (~2 min).
    - Records with empty analysis stats are treated as "not ready" so the panel
      never shows empty engine counts.
-4. The result (verdict, scan date, report URL) is rendered by `content.js`.
-
-Colors use GitHub's own CSS variables with `prefers-color-scheme` fallbacks,
-so it stays consistent if GitHub's UI changes.
+4. `content.js` renders a two-section state machine panel from these messages.
 
 ## 📋 Notes & limits
 
-- URLs never scanned before must go through VirusTotal's queue — the panel
-  tells you and you can retry shortly after.
-- Free key limits: 4 req/min, 500 req/day.
-- GitHub's DOM changes often; if the button disappears, a page refresh (F5)
-  usually brings it back.
+- Repos whose ZIP exceeds 32 MB: file scan is skipped with a size warning
+  (URL reputation still works); drag-and-drop the ZIP on virustotal.com instead.
+- Private repos can't be downloaded without your GitHub login — file scan
+  works on public repos only.
+- VirusTotal's file queue can take a few minutes; the panel says "queued" and
+  a second click fetches the finished result without re-uploading.
+- Free key limits: 4 req/min, 500 req/day — the extension paces itself.
 
 ## 📄 License
 
