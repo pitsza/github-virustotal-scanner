@@ -7,12 +7,11 @@
  *   2) SHA-256 hesaplanır
  *   3) VT'de önceden taranmışsa → hazır sonuç anında gösterilir
  *   4) Taranmamışsa VT'ye YÜKLENİR ve panel HEMEN rapor linkini verir.
- *      Bekleme olmaz; kullanıcı VT sayfasında taramayı canlı izler
- *      (VT sayfası otomatik güncellenir).
+ *      Bekleme olmaz; kullanıcı VT sayfasında taramayı canlı izler.
  *
- * Neden polling yok? Ücretsiz anahtarla dosya analizi dakikalar sürer ve
- * kullanıcıyı boş bekletmek yerine sonucu VT'nin kendi sayfasında izlemek
- * daha hızlı ve daha keyifli. Ayrıca istek sayısı düşük kalır (2 istek).
+ * DİL: Bu dosyada kullanıcıya gösterilen sabit metin YOKTUR. Hatalar
+ * çevrilebilir kod olarak gönderilir (BAD_KEY, RATE_LIMIT, HTTP_404 vb.),
+ * metinleri content.js seçilen dile göre üretir.
  *
  * LİMİT (ücretsiz VT anahtarı): dosya 32 MB (30 MB'ta kesiyoruz).
  *
@@ -26,12 +25,12 @@ const CODELOAD = 'https://codeload.github.com';
 
 const MAX_ZIP_BYTES = 30 * 1024 * 1024; // ücretsiz VT limiti 32 MB
 
-/** Şık bir hata mesajı üret (status koduna göre). */
-function vtError(status) {
-  if (status === 401) return 'API anahtarı geçersiz veya eksik (401).';
-  if (status === 403) return 'Bu uç nokta için yetkiniz yok (403).';
-  if (status === 429) return 'VirusTotal oran limiti aşıldı, biraz bekleyin (429).';
-  return 'VirusTotal isteği başarısız oldu (HTTP ' + status + ').';
+/** Hata mesajı yerine çevrilebilir HATA KODU döndürür (status koduna göre).
+ *  Metinleri content.js dile göre üretir; burada sabit Türkçe metin yok. */
+function vtErrorCode(status) {
+  if (status === 401 || status === 403) return 'BAD_KEY';
+  if (status === 429) return 'RATE_LIMIT';
+  return 'HTTP_' + status;
 }
 
 /** Anahtarı storage'dan oku. */
@@ -79,7 +78,7 @@ async function fetchFileReport(sha256, apiKey) {
     headers: { 'x-apikey': apiKey }
   });
   if (res.status === 404) return null;
-  if (!res.ok) throw new Error(vtError(res.status));
+  if (!res.ok) throw new Error(vtErrorCode(res.status));
   const json = await res.json();
   const attrs = json.data.attributes || {};
 
@@ -106,7 +105,7 @@ async function uploadZip(buffer, fileName, apiKey) {
     headers: { 'x-apikey': apiKey },
     body: form
   });
-  if (!res.ok) throw new Error(vtError(res.status));
+  if (!res.ok) throw new Error(vtErrorCode(res.status));
 }
 
 /** Ana akış: repo → ZIP → SHA-256 → (hazırsa sonuç) → (değilse yükle + link). */
@@ -117,7 +116,7 @@ async function scanFiles(port, msg, apiKey) {
   const info = await getRepoInfo(msg.owner, msg.repo);
   const branch = info ? info.defaultBranch : 'HEAD';
   if (info && info.sizeKB * 1024 > MAX_ZIP_BYTES) {
-    port.postMessage({ stage: 'file', error: 'TOO_BIG', sizeMB: (info.sizeKB / 1024).toFixed(1) });
+    port.postMessage({ stage: 'file', error: 'TOO_BIG', message: ((info.sizeKB / 1024).toFixed(1)) });
     return;
   }
 
@@ -129,7 +128,7 @@ async function scanFiles(port, msg, apiKey) {
     return;
   }
   if (buffer.byteLength > MAX_ZIP_BYTES) {
-    port.postMessage({ stage: 'file', error: 'TOO_BIG', sizeMB: (buffer.byteLength / 1048576).toFixed(1) });
+    port.postMessage({ stage: 'file', error: 'TOO_BIG', message: ((buffer.byteLength / 1048576).toFixed(1)) });
     return;
   }
 
