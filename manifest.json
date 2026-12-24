@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "GitHub Repo Güvenlik Taraması (VirusTotal)",
-  "version": "1.3.0",
-  "description": "GitHub repo adresini anında tarar, dosyalarını arka planda VirusTotal ile tarar. Ücretsiz anahtar yeter.",
+  "version": "1.4.0",
+  "description": "GitHub repo dosyalarını tek tıkla VirusTotal'a yükleyip tarar; sonuç VT sayfasında canlı izlenir. Ücretsiz anahtar yeter.",
   "permissions": [
     "storage"
   ],

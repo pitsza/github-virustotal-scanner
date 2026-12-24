@@ -1,21 +1,20 @@
 /**
  * background.js — Service Worker (Manifest V3)
  *
- * GÖREV: HİBRİT TARAMA — hem hız hem derinlik:
+ * GÖREV: DOSYA TARAMASI — beklemeden, link odaklı:
  *
- *   1) URL İTİBARI (anında): repo adresi VirusTotal'da sorgulanır,
- *      sonuç content script'e hemen gönderilir.
- *   2) DOSYA TARAMASI (arka plan): repo ZIP indirilir → SHA-256 →
- *      VT'ye yüklenir → 70+ motor analiz eder. Her adımda content
- *      script'e canlı durum bildirimi yapılır (port üzerinden).
+ *   1) Repo ZIP indirilir (codeload.github.com)
+ *   2) SHA-256 hesaplanır
+ *   3) VT'de önceden taranmışsa → hazır sonuç anında gösterilir
+ *   4) Taranmamışsa VT'ye YÜKLENİR ve panel HEMEN rapor linkini verir.
+ *      Bekleme olmaz; kullanıcı VT sayfasında taramayı canlı izler
+ *      (VT sayfası otomatik güncellenir).
  *
- * Content script ile iletişim: chrome.runtime.connect port'u.
- * Tek seferlik sendMessage yerine port kullanıyoruz çünkü dosya
- * taraması dakikalar sürebilir ve panelin canlı güncellenmesi gerekir.
+ * Neden polling yok? Ücretsiz anahtarla dosya analizi dakikalar sürer ve
+ * kullanıcıyı boş bekletmek yerine sonucu VT'nin kendi sayfasında izlemek
+ * daha hızlı ve daha keyifli. Ayrıca istek sayısı düşük kalır (2 istek).
  *
- * LİMİTLER (ücretsiz VT anahtarı):
- *   - Dosya: 32 MB (30 MB'ta güvenli sınır)
- *   - 4 istek/dk → sorgular 20 sn arayla, 429'da hata fırlatmadan bekleriz
+ * LİMİT (ücretsiz VT anahtarı): dosya 32 MB (30 MB'ta kesiyoruz).
  *
  * Not: Anahtar KODDA SAKLANMAZ. chrome.storage.local'den okunur
  * ve yalnızca API isteğinin header'ında kullanılır.
@@ -26,16 +25,6 @@ const GITHUB_API = 'https://api.github.com/repos';
 const CODELOAD = 'https://codeload.github.com';
 
 const MAX_ZIP_BYTES = 30 * 1024 * 1024; // ücretsiz VT limiti 32 MB
-
-// Sorgu aralıkları: dakikada ~3 istekte kalırız (limit 4/dk).
-const URL_POLL_MAX = 3;
-const FILE_POLL_MAX = 6; // dosya analizi uzun sürebildiği için daha çok bekleriz
-const POLL_INTERVAL_MS = 20000;
-
-/** VirusTotal'ın kullandığı URL kimliği: base64(url), '=' dolgusu atılmış. */
-function vtUrlId(url) {
-  return btoa(url).replace(/=+$/, '');
-}
 
 /** Şık bir hata mesajı üret (status koduna göre). */
 function vtError(status) {
@@ -80,81 +69,11 @@ async function downloadRepoZip(owner, repo, branch) {
   return res.arrayBuffer();
 }
 
-/* --------------------------- URL İTİBARI --------------------------- */
-
-/** URL raporunu çek. 404 veya analiz henüz bitmemişse null döner. */
-async function fetchUrlReport(url, apiKey) {
-  const res = await fetch(`${VT_API_BASE}/urls/${vtUrlId(url)}`, {
-    headers: { 'x-apikey': apiKey }
-  });
-  if (res.status === 404) return null;
-  if (!res.ok) throw new Error(vtError(res.status));
-  const json = await res.json();
-  const attrs = json.data.attributes || {};
-
-  const stats = attrs.last_analysis_stats || null;
-  const counted =
-    (stats ? (stats.malicious || 0) + (stats.suspicious || 0) +
-             (stats.harmless || 0) + (stats.undetected || 0) : 0);
-
-  // Kayıt var ama motor sonuçları hâlâ boş → "hazır değil".
-  if (!stats || counted === 0) return null;
-
-  return {
-    stats: stats,
-    lastScanDate: attrs.last_analysis_date || null,
-    reportUrl: 'https://www.virustotal.com/gui/url/' + json.data.id
-  };
-}
-
-/** URL'yi taramaya gönder (POST /urls). */
-async function submitScan(url, apiKey) {
-  const body = new URLSearchParams({ url: url });
-  const res = await fetch(`${VT_API_BASE}/urls`, {
-    method: 'POST',
-    headers: { 'x-apikey': apiKey, 'content-type': 'application/x-www-form-urlencoded' },
-    body: body.toString()
-  });
-  if (!res.ok) throw new Error(vtError(res.status));
-}
-
-/** URL sonucunu bekle (20 sn arayla). */
-async function pollUrl(url, apiKey) {
-  for (let i = 0; i < URL_POLL_MAX; i++) {
-    await new Promise(r => setTimeout(r, POLL_INTERVAL_MS));
-    try {
-      const report = await fetchUrlReport(url, apiKey);
-      if (report) return report;
-    } catch (err) { /* 429 vb. → beklemeye devam */ }
-  }
-  return null;
-}
-
-/** URL itibar taramasını çalıştır ve sonucu port'tan bildir. */
-async function scanUrl(port, msg, apiKey) {
-  let report = await fetchUrlReport(msg.url, apiKey);
-  if (!report) {
-    try {
-      await submitScan(msg.url, apiKey);
-    } catch (err) {
-      port.postMessage({ stage: 'url', error: true, message: err.message });
-      return;
-    }
-    report = await pollUrl(msg.url, apiKey);
-    if (!report) {
-      port.postMessage({
-        stage: 'url', queued: true,
-        reportUrl: 'https://www.virustotal.com/gui/url/' + vtUrlId(msg.url)
-      });
-      return;
-    }
-  }
-  port.postMessage({ stage: 'url', report: report });
-}
-
-/* --------------------------- DOSYA TARAMASI --------------------------- */
-
-/** Dosya raporunu çek. 404 veya analiz bitmemişse null döner. */
+/** Dosya raporunu çek (GET /files/{sha256}). Analiz hazırsa sonucu döndürür.
+ *
+ * VT dosyayı yükledikten hemen sonra kaydı açar ama motor sonuçları
+ * ancak analiz bitince dolar — istatistikler boşsa null döneriz.
+ */
 async function fetchFileReport(sha256, apiKey) {
   const res = await fetch(`${VT_API_BASE}/files/${sha256}`, {
     headers: { 'x-apikey': apiKey }
@@ -190,19 +109,7 @@ async function uploadZip(buffer, fileName, apiKey) {
   if (!res.ok) throw new Error(vtError(res.status));
 }
 
-/** Dosya sonucunu bekle (20 sn arayla, ~2 dk'ya kadar). */
-async function pollFile(sha256, apiKey) {
-  for (let i = 0; i < FILE_POLL_MAX; i++) {
-    await new Promise(r => setTimeout(r, POLL_INTERVAL_MS));
-    try {
-      const report = await fetchFileReport(sha256, apiKey);
-      if (report) return report;
-    } catch (err) { /* 429 vb. → beklemeye devam */ }
-  }
-  return null;
-}
-
-/** Dosya taramasını çalıştır; her adımı port'tan bildir. */
+/** Ana akış: repo → ZIP → SHA-256 → (hazırsa sonuç) → (değilse yükle + link). */
 async function scanFiles(port, msg, apiKey) {
   port.postMessage({ stage: 'file', status: 'checking' });
 
@@ -229,30 +136,27 @@ async function scanFiles(port, msg, apiKey) {
   // 3) SHA-256 hesapla ve VT'de önceden taranmış mı bak.
   const sha256 = await sha256Hex(buffer);
   port.postMessage({ stage: 'file', status: 'checking_vt' });
-  let report = await fetchFileReport(sha256, apiKey);
-
-  // 4) Taranmamışsa yükle ve analiz bitmesini bekle.
-  if (!report) {
-    port.postMessage({ stage: 'file', status: 'uploading' });
-    try {
-      await uploadZip(buffer, msg.repo + '.zip', apiKey);
-    } catch (err) {
-      port.postMessage({ stage: 'file', error: true, message: err.message });
-      return;
-    }
-
-    port.postMessage({ stage: 'file', status: 'analyzing' });
-    report = await pollFile(sha256, apiKey);
-    if (!report) {
-      port.postMessage({
-        stage: 'file', queued: true,
-        reportUrl: `https://www.virustotal.com/gui/file/${sha256}`
-      });
-      return;
-    }
+  const report = await fetchFileReport(sha256, apiKey);
+  if (report) {
+    // Cache isabeti: sonuç hazır, anında göster.
+    port.postMessage({ stage: 'file', report: report });
+    return;
   }
 
-  port.postMessage({ stage: 'file', report: report });
+  // 4) Taranmamış: yükle ve HEMEN link ver. Bekleme VT sayfasında olur.
+  port.postMessage({ stage: 'file', status: 'uploading' });
+  try {
+    await uploadZip(buffer, msg.repo + '.zip', apiKey);
+  } catch (err) {
+    port.postMessage({ stage: 'file', error: true, message: err.message });
+    return;
+  }
+
+  port.postMessage({
+    stage: 'file',
+    started: true,
+    reportUrl: `https://www.virustotal.com/gui/file/${sha256}`
+  });
 }
 
 /* --------------------------- PORT YÖNLENDİRİCİ --------------------------- */
@@ -265,15 +169,10 @@ chrome.runtime.onConnect.addListener((port) => {
 
     const apiKey = await getApiKey();
     if (!apiKey) {
-      port.postMessage({ stage: 'url', error: 'NO_KEY' });
+      port.postMessage({ stage: 'file', error: 'NO_KEY' });
       return;
     }
 
-    // İki tarama da paralel başlar; URL sonucu ekrana önce gelir.
-    // Her biri kendi hatalarını kendi bölümüne bildirir.
-    scanUrl(port, msg, apiKey).catch(err => {
-      port.postMessage({ stage: 'url', error: true, message: err && err.message });
-    });
     scanFiles(port, msg, apiKey).catch(err => {
       port.postMessage({ stage: 'file', error: true, message: err && err.message });
     });
