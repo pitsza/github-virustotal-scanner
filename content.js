@@ -6,6 +6,8 @@
  *    sayfanın başlık çubuğuna belirgin bir buton ekler.
  *  - Butona basılınca background.js'e mesaj atar ve sonucu
  *    sayfanın sağ üstünde küçük bir panelde gösterir.
+ *  - Tarama GERÇEK DOSYA taramasıdır: background.js repo ZIP'ini indirip
+ *    VirusTotal'a yükler, 70+ motor zip içindeki her dosyayı tarar.
  *  - GitHub bir SPA'dır: sayfa değişimlerini MutationObserver ile
  *    takip eder, buton gerekirse yeniden eklenir.
  *
@@ -111,7 +113,7 @@
     const btn = document.createElement('button');
     btn.id = BUTTON_ID;
     btn.dataset.repo = repo.owner + '/' + repo.repo;
-    btn.title = 'Bu repository URL\'sini VirusTotal ile tara';
+    btn.title = 'Repo dosyalarını VirusTotal ile tara';
     btn.textContent = '🛡️ Tarama';
     btn.addEventListener('click', () => runScan(repo, btn));
 
@@ -140,10 +142,14 @@
   /** Taramayı başlat: paneli aç, background'a mesaj at, sonucu yaz. */
   function runScan(repo, btn) {
     btn.disabled = true;
-    openPanel(`<h3>⏳ Taranıyor…</h3><div class="vt-muted">${repo.url}</div>
-               <div class="vt-muted">VirusTotal'a gönderiliyor, bu birkaç saniye sürebilir.</div>`);
+    openPanel(`<h3>⏳ Dosyalar taranıyor…</h3>
+               <div class="vt-muted">${repo.url}</div>
+               <div class="vt-muted">Repo ZIP olarak indirilip VirusTotal'a yükleniyor.
+               İlk tarama 1–2 dakika sürebilir, sayfayı kapatmayın.</div>`);
 
-    chrome.runtime.sendMessage({ type: 'SCAN', url: repo.url }, (resp) => {
+    chrome.runtime.sendMessage(
+      { type: 'SCAN', url: repo.url, owner: repo.owner, repo: repo.repo },
+      (resp) => {
       btn.disabled = false;
 
       if (chrome.runtime.lastError) {
@@ -164,6 +170,22 @@
           </div>`);
         return;
       }
+      if (resp.error === 'TOO_BIG') {
+        openPanel(`
+          <h3>📦 Repo çok büyük</h3>
+          <div>Bu repo yaklaşık <b>${resp.sizeMB} MB</b>; ücretsiz VirusTotal anahtarı
+          en fazla 32 MB dosya kabul ediyor.</div>
+          <div class="vt-muted">Manuel tarama: repoyu ZIP indirip
+          <a href="https://www.virustotal.com" target="_blank" rel="noopener">virustotal.com</a>
+          ana sayfasına sürükleyin.</div>`);
+        return;
+      }
+      if (resp.error === 'DOWNLOAD_FAILED') {
+        openPanel(`
+          <h3>📥 ZIP indirilemedi</h3>
+          <div>Repo özel (private) olabilir veya GitHub geçici bir hata verdi.</div>`);
+        return;
+      }
       if (resp.error) {
         openPanel(`<h3>❌ Hata</h3><div>${resp.message || resp.error}</div>`);
         return;
@@ -171,7 +193,9 @@
       if (resp.queued) {
         openPanel(`
           <h3>📨 Tarama kuyruğa alındı</h3>
-          <div>VirusTotal bu URL'yi henüz taramamış. Kısa süre sonra tekrar deneyin.</div>
+          <div>VirusTotal dosyaları hâlâ işliyor. Birkaç dakika sonra
+          <b>tekrar aynı butona basın</b> — sonuç hazır olduğunda gösterilecek
+          (yeniden yükleme yapmaz).</div>
           <div style="margin-top:8px"><a href="${resp.reportUrl}" target="_blank" rel="noopener">VirusTotal raporunu aç →</a></div>`);
         return;
       }
@@ -180,7 +204,7 @@
     });
   }
 
-  /** Başarılı tarama sonucunu panelde göster. */
+  /** Başarılı tarama sonucunu panelde göster (DOSYA taraması). */
   function renderResult(resp) {
     const s = resp.stats || {};
     const harmful = (s.malicious || 0) + (s.suspicious || 0);
@@ -199,13 +223,14 @@
     }
 
     openPanel(`
-      <h3>🛡️ VirusTotal Sonucu</h3>
+      <h3>🛡️ VirusTotal Dosya Taraması</h3>
+      <div class="vt-row vt-muted">Taranan: repo ZIP'i (tüm dosyalar)</div>
       ${verdict}
       <div class="vt-row">Temiz bulan motorlar: <span class="vt-good">${clean}</span></div>
       <div class="vt-row">Kötü bulan motorlar: <span class="vt-bad">${harmful}</span></div>
       <div class="vt-row vt-muted">Son tarama: ${date}</div>
       <div class="vt-links">
-        <div class="vt-row"><a href="${resp.reportUrl}" target="_blank" rel="noopener">VirusTotal rapor sayfası →</a></div>
+        <div class="vt-row"><a href="${resp.reportUrl}" target="_blank" rel="noopener">VirusTotal rapor sayfası (dosya detayları) →</a></div>
         <div class="vt-row"><a href="https://github.com/${location.pathname.split('/').filter(Boolean).slice(0,2).join('/')}/network/dependencies" target="_blank" rel="noopener">Dependency grafı & uyarılar →</a></div>
         <div class="vt-row"><a href="${location.origin + location.pathname}/security/policy" target="_blank" rel="noopener">Security policy (SECURITY.md) →</a></div>
         <div class="vt-row"><a href="${location.origin + location.pathname}/security/dependabot" target="_blank" rel="noopener">Dependabot uyarıları →</a></div>
