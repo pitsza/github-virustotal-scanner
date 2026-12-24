@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<!-- Uzantı ikonuna tıklayınca açılan ayar penceresi: API anahtarı kaydı. -->
+<html lang="tr">
+<head>
+  <meta charset="utf-8" />
+  <style>
+    :root { color-scheme: light dark; }
+    body {
+      width: 320px; margin: 0; padding: 16px;
+      font-family: -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 13px;
+      background: #ffffff; color: #1f2328;
+    }
+    @media (prefers-color-scheme: dark) {
+      body { background: #0d1117; color: #c9d1d9; }
+      input { background: #21262d !important; color: #c9d1d9 !important; border-color: #30363d !important; }
+    }
+    h1 { font-size: 15px; margin: 0 0 4px; }
+    p.sub { margin: 0 0 12px; color: inherit; opacity: .75; }
+    input {
+      width: 100%; box-sizing: border-box; padding: 8px 10px;
+      border: 1px solid #d0d7de; border-radius: 6px; margin-bottom: 10px;
+      font-size: 13px;
+    }
+    button {
+      width: 100%; padding: 8px 10px; font-size: 13px; font-weight: 600;
+      color: #fff; background: #1f883d; border: 1px solid rgba(31,35,40,.15);
+      border-radius: 6px; cursor: pointer;
+    }
+    button:hover { filter: brightness(1.08); }
+    #status { margin-top: 10px; min-height: 18px; }
+    .ok { color: #1a7f37; }
+    @media (prefers-color-scheme: dark) { .ok { color: #3fb950; } }
+    .err { color: #cf222e; }
+    @media (prefers-color-scheme: dark) { .err { color: #f85149; } }
+    a { color: #0969da; text-decoration: none; }
+    @media (prefers-color-scheme: dark) { a { color: #58a6ff; } }
+  </style>
+</head>
+<body>
+  <h1>🛡️ VirusTotal API Anahtarı</h1>
+  <p class="sub">
+    Ücretsiz anahtarınızı
+    <a href="https://www.virustotal.com/gui/my-apikey" target="_blank" rel="noopener">virustotal.com</a>
+    üzerinden alın. Anahtar yalnızca bu bilgisayarda
+    (chrome.storage.local) saklanır.
+  </p>
+
+  <input id="apiKey" type="password" placeholder="VirusTotal API anahtarı"
+         autocomplete="off" spellcheck="false" />
+  <button id="save">Kaydet</button>
+  <div id="status"></div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

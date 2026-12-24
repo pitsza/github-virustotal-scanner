@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "GitHub Repo Güvenlik Taraması (VirusTotal)",
+  "version": "1.0.0",
+  "description": "GitHub'daki bir repository'yi tek tıkla VirusTotal ile tarar. Sonuçları sayfada küçük bir panelde gösterir.",
+  "permissions": [
+    "storage"
+  ],
+  "host_permissions": [
+    "https://github.com/*",
+    "https://www.virustotal.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://github.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "VirusTotal API anahtarı ayarları"
+  }
+}
