@@ -15,8 +15,11 @@ const VT_API_BASE = 'https://www.virustotal.com/api/v3';
 
 // Yeni bir tarama gönderildikten sonra sonucun hazır olması için
 // kaç kez ve ne aralıkla kontrol edileceği (VirusTotal kuyruğu sürebilir).
-const POLL_MAX_TRIES = 6;
-const POLL_INTERVAL_MS = 5000;
+// ÖNEMLİ: Ücretsiz anahtar limiti dakikada 4 istektir. Bu yüzden
+// 20 saniyede bir soruyoruz (dakikada en fazla 3 istek) ve 429 hatası
+// alırsak hata fırlatmak yerine beklemeye devam ediyoruz.
+const POLL_MAX_TRIES = 3;
+const POLL_INTERVAL_MS = 20000;
 
 /** VirusTotal'ın kullandığı URL kimliği: base64(url), '=' dolgusu atılmış. */
 function vtUrlId(url) {
@@ -54,11 +57,15 @@ async function submitScan(url, apiKey) {
 
 /** Analiz sonucunu bekle ve hazır olunca URL raporunu döndür. */
 async function pollUntilReady(url, apiKey) {
-  const id = vtUrlId(url);
   for (let i = 0; i < POLL_MAX_TRIES; i++) {
     await new Promise(r => setTimeout(r, POLL_INTERVAL_MS));
-    const report = await fetchUrlReport(url, apiKey);
-    if (report) return report; // rapor hazırsa döndür
+    try {
+      const report = await fetchUrlReport(url, apiKey);
+      if (report) return report; // rapor hazırsa döndür
+    } catch (err) {
+      // 429 (limit) gibi geçici hatalarda beklemeye devam et; hata fırlatma.
+      // Böylece ücretsiz anahtar limiti tarama sırasında patlamaz.
+    }
   }
   return null; // süre doldu; arayüz "tarama kuyruğa alındı" gösterir
 }
