@@ -26,7 +26,8 @@ const CODELOAD = 'https://codeload.github.com';
 const MAX_ZIP_BYTES = 30 * 1024 * 1024;
 
 // Sonuç bekleme: dakikada en fazla ~3 VT isteği olacak şekilde.
-const POLL_MAX_TRIES = 4;
+// Dosya analizi VT kuyruğunda birkaç dakika sürebildiği için toplam ~2 dk bekleriz.
+const POLL_MAX_TRIES = 6;
 const POLL_INTERVAL_MS = 20000;
 
 /** Şık bir hata mesajı üret (status koduna göre). */
@@ -74,7 +75,12 @@ async function downloadRepoZip(owner, repo, branch) {
   return res.arrayBuffer();
 }
 
-/** Dosya raporunu çek (GET /files/{sha256}). Taranmamışsa null döner. */
+/** Dosya raporunu çek (GET /files/{sha256}). Analiz HAZIR değilse null döner.
+ *
+ * ÖNEMLİ: VirusTotal, dosyayı yükledikten hemen sonra kaydı oluşturur ama
+ * motor sonuçları (last_analysis_stats) ancak analiz bitince dolar.
+ * Bu yüzden istatistikler boşsa/eksikse null döndürüp beklemeye devam ederiz.
+ */
 async function fetchFileReport(sha256, apiKey) {
   const res = await fetch(`${VT_API_BASE}/files/${sha256}`, {
     headers: { 'x-apikey': apiKey }
@@ -83,11 +89,22 @@ async function fetchFileReport(sha256, apiKey) {
   if (!res.ok) throw new Error(vtError(res.status));
   const json = await res.json();
   const attrs = json.data.attributes || {};
+
+  const stats = attrs.last_analysis_stats || null;
+  const counted =
+    (stats ? (stats.malicious || 0) + (stats.suspicious || 0) +
+             (stats.harmless || 0) + (stats.undetected || 0) : 0);
+
+  if (!stats || counted === 0) {
+    // Kayıt var ama analiz henüz tamamlanmamış → "hazır değil" say.
+    return null;
+  }
+
   return {
     ok: true,
     sha256: sha256,
     fileName: attrs.meaningful_name || 'repo.zip',
-    stats: attrs.last_analysis_stats || null,
+    stats: stats,
     lastScanDate: attrs.last_analysis_date || null, // UNIX saniye
     // Kullanıcının tarayıcıda açacağı rapor sayfası:
     reportUrl: `https://www.virustotal.com/gui/file/${sha256}`
